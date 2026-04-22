@@ -178,9 +178,9 @@ defmodule Waffle.File do
     end
   end
 
-  # hackney :connect_timeout - timeout used when establishing a connection, in milliseconds
-  # hackney :recv_timeout - timeout used when receiving from a connection, in milliseconds
-  # hackney :max_body_length - maximum size of the file to download, in bytes. Defaults to :infinity
+  # :connect_timeout - timeout used when establishing a connection, in milliseconds
+  # :recv_timeout - timeout used when receiving from a connection, in milliseconds
+  # :max_body_length - maximum size of the file to accept, in bytes. Defaults to :infinity
   # :backoff_max - maximum backoff time, in milliseconds
   # :backoff_factor - a backoff factor to apply between attempts, in milliseconds
   defp get_remote_path(remote_path, definition) do
@@ -198,76 +198,78 @@ defmodule Waffle.File do
     request(remote_path, headers, options)
   end
 
+  # Delegates to the HTTP client configured for ex_aws (defaults to ExAws.Request.Hackney).
+  # Using ExAws.Request.HttpClient instead of calling :hackney directly means waffle is
+  # not tied to a specific hackney version, and users can swap in any compatible client
+  # (Req, Finch, etc.) by setting: config :ex_aws, http_client: MyApp.HttpClient
   defp request(remote_path, headers, options, tries \\ 0) do
-    with {:ok, 200, response_headers, client_ref} <-
-           :hackney.get(URI.to_string(remote_path), headers, "", options),
-         res when elem(res, 0) == :ok <- body(client_ref, response_headers) do
-      res
-    else
-      {:error, %{reason: :timeout}} ->
-        case retry(tries, options) do
-          {:ok, :retry} -> request(remote_path, headers, options, tries + 1)
-          {:error, :out_of_tries} -> {:error, :timeout}
-        end
+    # Pass only HTTP-level options to the client; retry opts are waffle-internal
+    http_opts = Keyword.take(options, [:follow_redirect, :recv_timeout, :connect_timeout])
 
-      {:error, :timeout} ->
+    case http_client().request(:get, URI.to_string(remote_path), "", headers, http_opts) do
+      {:ok, %{status_code: 200, headers: response_headers, body: body}} ->
+        process_response(body, response_headers)
+
+      {:error, %{reason: :timeout}} ->
         case retry(tries, options) do
           {:ok, :retry} -> request(remote_path, headers, options, tries + 1)
           {:error, :out_of_tries} -> {:error, :recv_timeout}
         end
 
-      {:ok, 503, _headers, client_ref} = response ->
+      {:ok, %{status_code: 503}} ->
         case retry(tries, options) do
           {:ok, :retry} ->
             request(remote_path, headers, options, tries + 1)
 
           {:error, :out_of_tries} ->
-            :hackney.close(client_ref)
-            {:error, {:waffle_hackney_error, response}}
+            {:error, {:waffle_http_error, 503}}
         end
 
-      {:ok, _, _, client_ref} = response ->
-        :hackney.close(client_ref)
-        {:error, {:waffle_hackney_error, response}}
+      {:ok, %{status_code: status}} ->
+        {:error, {:waffle_http_error, status}}
+
+      {:error, %{reason: reason}} ->
+        {:error, {:waffle_http_error, reason}}
 
       _err ->
-        {:error, :waffle_hackney_error}
+        {:error, :waffle_http_error}
     end
   end
 
-  defp body(client_ref, response_headers) do
+  defp http_client do
+    Application.get_env(:ex_aws, :http_client, ExAws.Request.Hackney)
+  end
+
+  defp process_response(body, response_headers) do
     max_body_length = Application.get_env(:waffle, :max_body_length, :infinity)
 
-    case :hackney.body(client_ref, max_body_length) do
-      {:ok, body} ->
-        response_headers = :hackney_headers.new(response_headers)
-        filename = content_disposition(response_headers)
+    if max_body_length != :infinity and byte_size(body) > max_body_length do
+      {:error, :body_too_large}
+    else
+      filename = content_disposition(response_headers)
 
-        if is_nil(filename) do
-          {:ok, body}
-        else
-          {:ok, body, filename}
-        end
-
-      err ->
-        err
+      if is_nil(filename) do
+        {:ok, body}
+      else
+        {:ok, body, filename}
+      end
     end
   end
 
   defp content_disposition(headers) do
-    case :hackney_headers.get_value("content-disposition", headers) do
-      :undefined ->
-        nil
-
-      value ->
-        case :hackney_headers.content_disposition(value) do
-          {_, [{"filename", filename} | _]} ->
-            filename
-
-          _ ->
-            nil
-        end
-    end
+    Enum.find_value(headers, fn {key, value} ->
+      if String.downcase(to_string(key)) == "content-disposition" do
+        value
+        |> to_string()
+        |> String.split(";")
+        |> Enum.find_value(fn part ->
+          case String.split(String.trim(part), "=", parts: 2) do
+            ["filename", filename] -> filename |> String.trim() |> String.trim("\"")
+            _ -> nil
+          end
+        end)
+      end
+    end)
   end
 
   defp retry(tries, options) do

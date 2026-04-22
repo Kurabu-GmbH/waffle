@@ -58,10 +58,19 @@ defmodule Waffle.Mixfile do
 
   defp deps do
     [
+      # ex_aws is required because waffle uses ExAws.Request.HttpClient for remote file
+      # downloads. This decouples waffle from any specific hackney version — users can
+      # plug in any compatible HTTP client via: config :ex_aws, http_client: MyApp.HttpClient
+      {:ex_aws, "~> 2.1"},
+
+      # Only needed when using the default ExAws.Request.Hackney HTTP client.
+      # If you configure a different client (Req, Finch, etc.) this dep can be dropped.
+      # Version is constrained to ~> 1.16 by ex_aws; once ex_aws supports hackney 3.x
+      # this constraint can be updated without any changes to waffle's code.
       {:hackney, "~> 1.9"},
 
       # If using Amazon S3
-      {:ex_aws, "~> 2.1", optional: true},
+      # ex_aws_s3 and sweet_xml remain optional — only needed for S3 storage
       {:ex_aws_s3, "~> 2.1", optional: true},
       {:sweet_xml, "~> 0.6", optional: true},
 

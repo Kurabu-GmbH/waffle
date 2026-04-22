@@ -180,12 +180,19 @@ defmodule WaffleTest.Actions.Store do
   end
 
   test "sets remote filename from content-disposition header when available" do
+    # Mock ExAws.Request.Hackney (the default ExAws.Request.HttpClient implementation)
+    # to return a content-disposition header so we can verify waffle reads the filename from it.
     with_mocks([
       {
-        :hackney_headers,
+        ExAws.Request.Hackney,
         [:passthrough],
-        get_value: fn "content-disposition", _headers ->
-          "attachment; filename=\"image three.png\""
+        request: fn :get, _url, "", _headers, _opts ->
+          {:ok,
+           %{
+             status_code: 200,
+             headers: [{"content-disposition", "attachment; filename=\"image three.png\""}],
+             body: ""
+           }}
         end
       },
       {
@@ -202,9 +209,11 @@ defmodule WaffleTest.Actions.Store do
   end
 
   test "sets HTTP headers for request to remote file" do
+    # Verify that definition-level remote_file_headers/1 are forwarded to the HTTP client.
+    # We mock ExAws.Request.Hackney since that is the default ExAws.Request.HttpClient.
     with_mocks([
       {
-        :hackney,
+        ExAws.Request.Hackney,
         [:passthrough],
         []
       },
@@ -219,7 +228,13 @@ defmodule WaffleTest.Actions.Store do
       DummyDefinitionWithHeaders.store("https://www.google.com/favicon.ico")
 
       assert_called(
-        :hackney.get("https://www.google.com/favicon.ico", [{"User-Agent", "MyApp"}], "", :_)
+        ExAws.Request.Hackney.request(
+          :get,
+          "https://www.google.com/favicon.ico",
+          "",
+          [{"User-Agent", "MyApp"}],
+          :_
+        )
       )
     end
   end
